@@ -3,16 +3,7 @@ dns.setDefaultResultOrder('ipv4first');
 
 const http = require('http');
 const axios = require('axios');
-
-// Native WebSocket (Node 22+) with automatic fallback to 'ws' package if installed
-let WebSocketImpl = typeof globalThis.WebSocket === 'function' ? globalThis.WebSocket : null;
-if (!WebSocketImpl) {
-  try {
-    WebSocketImpl = require('ws');
-  } catch {
-    WebSocketImpl = null;
-  }
-}
+const WebSocket = require('ws');
 
 // ---------------------------------------------------------------------------
 // Environment Variables (2 Telegram keys only)
@@ -29,25 +20,26 @@ if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
 // ---------------------------------------------------------------------------
 // Configuration & Constants
 // ---------------------------------------------------------------------------
-const SOL_SCAN_INTERVAL_MS = 95 * 1000; // 95 seconds (Solana: PumpPortal + RugCheck + Jupiter)
-const BSC_SCAN_INTERVAL_MS = 120 * 1000; // 120 seconds (BSC: GeckoTerminal)
-const MULTIPLIER_INTERVAL_MS = 90 * 1000; // 90 seconds (zero calls when empty)
-const GECKO_429_COOLDOWN_MS = 120 * 1000; // 120 seconds pause on GeckoTerminal 429
+const SOL_SCAN_INTERVAL_MS = 100 * 1000; // 100s (GeckoTerminal SOL + PumpPortal + RugCheck + Jupiter)
+const BSC_SCAN_INTERVAL_MS = 120 * 1000; // 120s (GeckoTerminal BSC + GoPlus)
+const MULTIPLIER_INTERVAL_MS = 90 * 1000; // 90s (zero calls when trackedTokens is empty)
+const GECKO_429_COOLDOWN_MS = 120 * 1000; // 120s pause on GeckoTerminal 429
+const GECKO_REQUEST_GAP_MS = 1200; // Small gap between trending_pools & new_pools
 
 const MAX_JUP_BATCH_SIZE = 50; // Jupiter Price v3 max mints per request
 const MAX_GECKO_MULTI_BATCH = 30; // GeckoTerminal multi-pool max per request
-const MAX_SOL_SAFETY_CHECKS_PER_CYCLE = 5; // Protect RugCheck rate limit
-const MAX_BSC_SAFETY_CHECKS_PER_CYCLE = 5;
+const MAX_SOL_SAFETY_CHECKS_PER_CYCLE = 6;
+const MAX_BSC_SAFETY_CHECKS_PER_CYCLE = 6;
 
-const MIN_AGE_MINUTES = 40;
-const MAX_AGE_MINUTES = 60;
-const MIN_LIQUIDITY_USD = 5000;
-const MIN_VOLUME_H1_USD = 15000;
+const MIN_AGE_MINUTES = 30;
+const MAX_AGE_MINUTES = 90;
+const MIN_LIQUIDITY_USD = 4000; // $4K
+const MIN_VOLUME_H1_USD = 8000; // $8K
 const MAX_BSC_TAX_RATIO = 0.05; // 5% max buy/sell tax
 
 const CHAIN_COOLDOWN_MS = 15 * 60 * 1000; // 15 min cooldown per chain
-const BSC_AFTER_SOL_DELAY_MS = 450 * 1000; // 7.5 min minimum after Solana alert
-const MIGRATION_TTL_MS = 90 * 60 * 1000; // Keep PumpPortal migrations for 90 min
+const CROSS_CHAIN_STAGGER_MS = 450 * 1000; // 7.5 min minimum gap between chains
+const MIGRATION_TTL_MS = 100 * 60 * 1000; // Keep PumpPortal migrations long enough to reach 30-90 min
 const MAX_TRACKED_AGE_MS = 24 * 60 * 60 * 1000; // Prune tracked tokens after 24h
 const SAFETY_CACHE_TTL_MS = 20 * 60 * 1000;
 
@@ -128,6 +120,10 @@ const publicHttp = axios.create({
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function normalizeKey(chain, address) {
   const clean = chain === 'bsc' ? address.toLowerCase() : address;
   return `${chain}:${clean}`;
@@ -175,13 +171,24 @@ function isValidSolanaMint(str) {
   return typeof str === 'string' && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(str);
 }
 
+function isValidBscAddress(str) {
+  return typeof str === 'string' && /^0x[a-fA-F0-9]{40}$/.test(str);
+}
+
+/**
+ * Rotation rules:
+ * - Each chain cools down for 15 minutes after publishing.
+ * - Cross-chain stagger: at least 7.5 minutes (450s) between SOL and BNB alerts.
+ */
 function canPublishChain(chain, now) {
   if (chain === 'solana') {
-    return now >= solCooldownUntil;
+    const solReady = now >= solCooldownUntil;
+    const afterBscReady = lastBscAlertAt === 0 || now - lastBscAlertAt >= CROSS_CHAIN_STAGGER_MS;
+    return solReady && afterBscReady;
   }
   if (chain === 'bsc') {
     const bscReady = now >= bscCooldownUntil;
-    const afterSolReady = lastSolAlertAt === 0 || now - lastSolAlertAt >= BSC_AFTER_SOL_DELAY_MS;
+    const afterSolReady = lastSolAlertAt === 0 || now - lastSolAlertAt >= CROSS_CHAIN_STAGGER_MS;
     return bscReady && afterSolReady;
   }
   return false;
@@ -235,7 +242,7 @@ async function sendTelegramMessage(text, replyToMessageId = null) {
 }
 
 // ---------------------------------------------------------------------------
-// GeckoTerminal Helper (BSC only)
+// GeckoTerminal Helper & Unified Parser (Solana + BSC)
 // ---------------------------------------------------------------------------
 async function geckoGet(url, sourceLabel) {
   if (isGeckoCoolingDown()) return null;
@@ -255,20 +262,95 @@ async function geckoGet(url, sourceLabel) {
   }
 }
 
+function parseGeckoPools(responseData, network) {
+  if (!responseData || !Array.isArray(responseData.data)) return [];
+
+  const includedTokens = new Map();
+  if (Array.isArray(responseData.included)) {
+    for (const item of responseData.included) {
+      if (item?.type === 'token' && item?.id) {
+        includedTokens.set(item.id, item.attributes || {});
+      }
+    }
+  }
+
+  const prefix = `${network}_`;
+  const pools = [];
+
+  for (const pool of responseData.data) {
+    const attrs = pool?.attributes;
+    if (!attrs?.address) continue;
+
+    const baseRelId = pool?.relationships?.base_token?.data?.id || '';
+    const tokenMeta = includedTokens.get(baseRelId) || {};
+    const addressFromId = baseRelId.startsWith(prefix) ? baseRelId.slice(prefix.length) : '';
+    const tokenAddress = tokenMeta.address || addressFromId;
+
+    if (network === 'solana' && !isValidSolanaMint(tokenAddress)) continue;
+    if (network === 'bsc' && !isValidBscAddress(tokenAddress)) continue;
+
+    const nameParts = String(attrs.name || '').split('/').map((s) => s.trim());
+    const symbol = tokenMeta.symbol || nameParts[0] || 'TOKEN';
+    const name = tokenMeta.name || symbol;
+
+    pools.push({
+      chain: network,
+      poolAddress: attrs.address,
+      address: tokenAddress,
+      symbol,
+      name,
+      priceUsd: Number(attrs.base_token_price_usd) || 0,
+      liquidityUsd: Number(attrs.reserve_in_usd) || 0,
+      volumeH1: Number(attrs.volume_usd?.h1) || 0,
+      txnsH1:
+        (Number(attrs.transactions?.h1?.buys) || 0) +
+        (Number(attrs.transactions?.h1?.sells) || 0),
+      marketCap: Number(attrs.market_cap_usd ?? attrs.fdv_usd) || 0,
+      createdAtMs: parseTimestampMs(attrs.pool_created_at),
+      chartUrl: `https://www.geckoterminal.com/${network}/pools/${attrs.address}`,
+      source: 'GeckoTerminal',
+    });
+  }
+
+  return pools;
+}
+
+async function fetchGeckoNetworkPools(network) {
+  const trendingData = await geckoGet(
+    `https://api.geckoterminal.com/api/v2/networks/${network}/trending_pools?include=base_token`,
+    `${network}/trending_pools`
+  );
+  if (isGeckoCoolingDown()) return [];
+
+  await sleep(GECKO_REQUEST_GAP_MS);
+
+  const newPoolsData = await geckoGet(
+    `https://api.geckoterminal.com/api/v2/networks/${network}/new_pools?include=base_token`,
+    `${network}/new_pools`
+  );
+  if (isGeckoCoolingDown()) return [];
+
+  const trendingPools = parseGeckoPools(trendingData, network).map((p) => ({
+    ...p,
+    source: 'GeckoTerminal Trending',
+    isTrending: true,
+  }));
+  const newPools = parseGeckoPools(newPoolsData, network).map((p) => ({
+    ...p,
+    source: 'GeckoTerminal New',
+    isTrending: false,
+  }));
+
+  return [...trendingPools, ...newPools];
+}
+
 // ---------------------------------------------------------------------------
 // PumpPortal WebSocket (Solana Live Migrations — Free, No Key)
 // ---------------------------------------------------------------------------
 function connectPumpPortal() {
   if (isShuttingDown) return;
 
-  if (!WebSocketImpl) {
-    console.warn(
-      '[PumpPortal] No WebSocket implementation found (use Node 22+ or install "ws"). Continuing with RugCheck + Jupiter only.'
-    );
-    return;
-  }
-
-  // Ensure strictly ONE active WebSocket connection at a time
+  // Keep strictly ONE active WebSocket connection
   if (pumpWs) {
     try {
       pumpWs.close();
@@ -280,10 +362,10 @@ function connectPumpPortal() {
   console.log(`[PumpPortal] Connecting to ${wsUrl}...`);
 
   try {
-    const ws = new WebSocketImpl(wsUrl);
+    const ws = new WebSocket(wsUrl);
     pumpWs = ws;
 
-    const handleOpen = () => {
+    ws.on('open', () => {
       pumpReconnectDelayMs = 5000;
       console.log('[PumpPortal] Connected. Subscribing to migrate events...');
       try {
@@ -291,19 +373,11 @@ function connectPumpPortal() {
       } catch (err) {
         console.error(`[PumpPortal] Subscribe error: ${err.message}`);
       }
-    };
+    });
 
-    const handleMessage = (eventOrData) => {
+    ws.on('message', (rawData) => {
       try {
-        const raw = typeof eventOrData === 'string'
-          ? eventOrData
-          : eventOrData?.data !== undefined
-            ? eventOrData.data
-            : eventOrData?.toString?.();
-
-        if (!raw) return;
-        const msg = JSON.parse(raw.toString());
-
+        const msg = JSON.parse(rawData.toString());
         const mint = msg?.mint || msg?.tokenAddress;
         if (!isValidSolanaMint(mint)) return;
         if (isIgnoredToken('solana', mint)) return;
@@ -321,44 +395,35 @@ function connectPumpPortal() {
         });
 
         // Keep memory bounded
-        if (migrationCandidates.size > 200) {
+        if (migrationCandidates.size > 250) {
           const oldestKey = migrationCandidates.keys().next().value;
           if (oldestKey) migrationCandidates.delete(oldestKey);
         }
 
-        console.log(`[PumpPortal] Migration detected: ${mint}${msg?.symbol ? ` ($${msg.symbol})` : ''}`);
+        console.log(
+          `[PumpPortal] Migration queued: ${mint}${msg?.symbol ? ` ($${msg.symbol})` : ''}`
+        );
       } catch {
-        // Ignore heartbeat/ack messages that are not JSON migrations
+        // Ignore non-JSON heartbeat/ack frames
       }
-    };
+    });
 
-    const handleClose = () => {
+    ws.on('close', () => {
       if (pumpWs === ws) pumpWs = null;
       if (isShuttingDown) return;
-      console.warn(`[PumpPortal] Disconnected. Reconnecting in ${Math.round(pumpReconnectDelayMs / 1000)}s...`);
+      console.warn(
+        `[PumpPortal] Disconnected. Reconnecting in ${Math.round(pumpReconnectDelayMs / 1000)}s...`
+      );
       clearTimeout(pumpReconnectTimer);
       pumpReconnectTimer = setTimeout(connectPumpPortal, pumpReconnectDelayMs);
       pumpReconnectDelayMs = Math.min(pumpReconnectDelayMs * 2, 60000);
-    };
+    });
 
-    const handleError = (err) => {
-      const msg = err?.message || 'WebSocket error';
-      console.error(`[PumpPortal] Error: ${msg}`);
-    };
-
-    if (typeof ws.addEventListener === 'function') {
-      ws.addEventListener('open', handleOpen);
-      ws.addEventListener('message', handleMessage);
-      ws.addEventListener('close', handleClose);
-      ws.addEventListener('error', handleError);
-    } else if (typeof ws.on === 'function') {
-      ws.on('open', handleOpen);
-      ws.on('message', handleMessage);
-      ws.on('close', handleClose);
-      ws.on('error', handleError);
-    }
+    ws.on('error', (err) => {
+      console.error(`[PumpPortal] Error: ${err?.message || 'WebSocket error'}`);
+    });
   } catch (err) {
-    console.error(`[PumpPortal] Failed to initialize WebSocket: ${err.message}`);
+    console.error(`[PumpPortal] Init failed: ${err.message}`);
     clearTimeout(pumpReconnectTimer);
     pumpReconnectTimer = setTimeout(connectPumpPortal, pumpReconnectDelayMs);
     pumpReconnectDelayMs = Math.min(pumpReconnectDelayMs * 2, 60000);
@@ -366,7 +431,7 @@ function connectPumpPortal() {
 }
 
 // ---------------------------------------------------------------------------
-// Jupiter Price API (v3 — Keyless, up to 50 mints in ONE call)
+// Jupiter Price API (v3 — Keyless, up to 50 mints in ONE batch call)
 // ---------------------------------------------------------------------------
 async function fetchJupiterPricesBatch(mints) {
   const result = new Map();
@@ -381,7 +446,6 @@ async function fetchJupiterPricesBatch(mints) {
     const { data } = await publicHttp.get(url);
     if (!data || typeof data !== 'object') return result;
 
-    // Supports v3 ({ [mint]: { usdPrice, liquidity, createdAt, priceChange24h } }) and v2 ({ data: { [mint]: { price } } })
     const mapObj = data.data && typeof data.data === 'object' ? data.data : data;
 
     for (const mint of uniqueMints) {
@@ -405,45 +469,8 @@ async function fetchJupiterPricesBatch(mints) {
 }
 
 // ---------------------------------------------------------------------------
-// RugCheck APIs (Discovery + Full Safety Report)
+// RugCheck APIs (Full Safety Report + Optional Stats Enrichment)
 // ---------------------------------------------------------------------------
-function extractRugCheckItems(data, sourceName, outMap) {
-  if (!Array.isArray(data)) return;
-
-  for (const item of data) {
-    const mint = item?.mint || item?.address || item?.id || item?.token?.mint;
-    if (!isValidSolanaMint(mint)) continue;
-    if (isIgnoredToken('solana', mint)) continue;
-
-    const key = normalizeKey('solana', mint);
-    if (alertedContracts.has(key)) continue;
-
-    const existing = outMap.get(mint);
-    const votes = Number(item?.vote_count ?? item?.votes ?? item?.upVotes ?? 0) || 0;
-    const detectedAt = parseTimestampMs(
-      item?.detectedAt ?? item?.createTime ?? item?.createdAt ?? item?.created_at
-    );
-
-    if (!existing) {
-      outMap.set(mint, {
-        mint,
-        symbol: item?.symbol || item?.tokenMeta?.symbol || '',
-        name: item?.name || item?.tokenMeta?.name || '',
-        detectedAt,
-        voteCount: votes,
-        isMigrated: false,
-        isTrending: sourceName === 'RugCheck Trending',
-        source: sourceName,
-      });
-    } else {
-      if (sourceName === 'RugCheck Trending') existing.isTrending = true;
-      if (votes > existing.voteCount) existing.voteCount = votes;
-      if (!existing.detectedAt && detectedAt) existing.detectedAt = detectedAt;
-      if (!existing.symbol && item?.symbol) existing.symbol = item.symbol;
-    }
-  }
-}
-
 async function fetchRugCheckReport(mint) {
   const key = normalizeKey('solana', mint);
   const cached = safetyCache.get(key);
@@ -482,8 +509,6 @@ async function fetchRugCheckReport(mint) {
       totalMarketLiquidity: Number(data?.totalMarketLiquidity) || 0,
       detectedAtMs: parseTimestampMs(data?.detectedAt),
       totalSupply,
-      totalHolders: Number(data?.totalHolders) || 0,
-      score: Number(data?.score_normalised ?? data?.score) || 0,
       badge: 'RugCheck: SAFE (0 Danger Risks)',
     };
 
@@ -554,12 +579,11 @@ async function verifyBscToken(address) {
 }
 
 // ---------------------------------------------------------------------------
-// Alert Formatting (English — Zero DexScreener Links)
+// Alert Formatting (English)
 // ---------------------------------------------------------------------------
 function buildSolAlertMessage(c) {
   const symbol = escapeHtml(c.symbol || 'SOL');
   const name = escapeHtml(c.name || symbol);
-  const ageLine = c.ageMinutes > 0 ? `${Math.round(c.ageMinutes)} min` : 'Recent Migration';
 
   return [
     '🟣🆓 <b>SOLANA FREE BACKUP ALERT!</b>',
@@ -569,8 +593,9 @@ function buildSolAlertMessage(c) {
     '',
     `💵 Price: <b>${formatPrice(c.entryPrice)}</b>`,
     `💧 Liquidity: <b>${formatUsd(c.liquidityUsd)}</b>`,
+    ...(c.volumeH1 > 0 ? [`📊 1h Volume: <b>${formatUsd(c.volumeH1)}</b>`] : []),
     `🏦 MCap/FDV: <b>${formatUsd(c.marketCap)}</b>`,
-    `⏱ Age: <b>${ageLine}</b>`,
+    `⏱ Age: <b>${Math.round(c.ageMinutes)} min</b>`,
     `📡 Source: <b>${escapeHtml(c.source)}</b>`,
     `🛡 Security: <b>${escapeHtml(c.safetyBadge)}</b>`,
     '',
@@ -600,10 +625,15 @@ function buildBscAlertMessage(c) {
 }
 
 // ---------------------------------------------------------------------------
-// Solana Scan Cycle (every 95s — PumpPortal + RugCheck + Jupiter)
+// Solana Scan Cycle (every 100s — GeckoTerminal 40 pools + PumpPortal + Jupiter + RugCheck)
 // ---------------------------------------------------------------------------
 async function runSolanaScan() {
   if (isScanningSol || isPublishing) return;
+  if (isGeckoCoolingDown()) {
+    const secs = Math.ceil((geckoCooldownUntil - Date.now()) / 1000);
+    console.log(`[SOL Scan] Skipping cycle (GeckoTerminal cooldown: ${secs}s left).`);
+    return;
+  }
 
   const now = Date.now();
   if (!canPublishChain('solana', now)) {
@@ -615,141 +645,163 @@ async function runSolanaScan() {
   try {
     cleanupSafetyCache(now);
 
-    // Prune stale PumpPortal migrations (> 90 min old)
+    // Prune stale PumpPortal migrations
     for (const [mint, info] of migrationCandidates.entries()) {
       if (now - info.detectedAt > MIGRATION_TTL_MS || alertedContracts.has(normalizeKey('solana', mint))) {
         migrationCandidates.delete(mint);
       }
     }
 
-    const candidates = new Map();
+    // 1. Fetch ~40 Solana pools from GeckoTerminal (trending_pools + new_pools)
+    const geckoPools = await fetchGeckoNetworkPools('solana');
 
-    // 1. Add recent PumpPortal migrations
+    // Keep highest-liquidity pool per Solana mint
+    const bestByMint = new Map();
+    for (const p of geckoPools) {
+      if (isIgnoredToken('solana', p.address)) continue;
+      const key = normalizeKey('solana', p.address);
+      if (alertedContracts.has(key)) continue;
+
+      const prev = bestByMint.get(p.address);
+      if (!prev || p.liquidityUsd > prev.liquidityUsd) {
+        bestByMint.set(p.address, {
+          ...p,
+          key,
+          isMigrated: migrationCandidates.has(p.address),
+        });
+      }
+    }
+
+    // 2. Filter GeckoTerminal Solana pools: 30-90 min, liq >= $4K, 1h vol >= $8K
+    const qualified = [];
+    for (const pool of bestByMint.values()) {
+      if (!pool.createdAtMs || pool.priceUsd <= 0) continue;
+
+      const ageMinutes = (now - pool.createdAtMs) / 60000;
+      if (
+        ageMinutes >= MIN_AGE_MINUTES &&
+        ageMinutes <= MAX_AGE_MINUTES &&
+        pool.liquidityUsd >= MIN_LIQUIDITY_USD &&
+        pool.volumeH1 >= MIN_VOLUME_H1_USD
+      ) {
+        qualified.push({
+          ...pool,
+          ageMinutes,
+          source: pool.isMigrated ? `${pool.source} + PumpPortal` : pool.source,
+        });
+      }
+    }
+
+    // 3. Also evaluate matured PumpPortal migrations (30-90 min) not in GeckoTerminal's 40 pools
+    const extraMints = [];
     for (const [mint, m] of migrationCandidates.entries()) {
+      if (bestByMint.has(mint)) continue;
       if (alertedContracts.has(normalizeKey('solana', mint))) continue;
-      candidates.set(mint, {
-        mint,
-        symbol: m.symbol,
-        name: m.name,
-        detectedAt: m.detectedAt,
-        voteCount: 0,
-        isMigrated: true,
+
+      const ageMin = (now - m.detectedAt) / 60000;
+      if (ageMin >= MIN_AGE_MINUTES && ageMin <= MAX_AGE_MINUTES) {
+        extraMints.push(mint);
+      }
+    }
+
+    // Batch-confirm prices via Jupiter Price API v3 (ONE call covering qualified + extra migrations)
+    const jupMints = [
+      ...qualified.map((q) => q.address),
+      ...extraMints,
+    ].slice(0, MAX_JUP_BATCH_SIZE);
+
+    if (jupMints.length === 0) {
+      console.log(
+        `[SOL Scan] Checked ${bestByMint.size} GeckoTerminal SOL tokens + ${migrationCandidates.size} queued migrations — none in 30-90m window.`
+      );
+      return;
+    }
+
+    const jupPrices = await fetchJupiterPricesBatch(jupMints);
+
+    // Enrich GeckoTerminal qualified tokens with Jupiter-confirmed price
+    const finalCandidates = [];
+    for (const q of qualified) {
+      const jup = jupPrices.get(q.address);
+      if (!jup) continue;
+      finalCandidates.push({
+        ...q,
+        entryPrice: jup.usdPrice,
+        liquidityUsd: Math.max(q.liquidityUsd, jup.liquidity),
+      });
+    }
+
+    // Include matured PumpPortal migrations confirmed by Jupiter with >= $4K liquidity
+    for (const mint of extraMints) {
+      const m = migrationCandidates.get(mint);
+      const jup = jupPrices.get(mint);
+      if (!m || !jup) continue;
+
+      const createdAtMs = jup.createdAtMs || m.detectedAt;
+      const ageMinutes = (now - createdAtMs) / 60000;
+      if (ageMinutes < MIN_AGE_MINUTES || ageMinutes > MAX_AGE_MINUTES) continue;
+      if (jup.liquidity > 0 && jup.liquidity < MIN_LIQUIDITY_USD) continue;
+
+      finalCandidates.push({
+        key: normalizeKey('solana', mint),
+        chain: 'solana',
+        poolAddress: m.poolAddress || '',
+        address: mint,
+        symbol: m.symbol || 'SOL',
+        name: m.name || m.symbol || 'Solana Token',
+        entryPrice: jup.usdPrice,
+        liquidityUsd: jup.liquidity,
+        volumeH1: 0,
+        txnsH1: 0,
+        marketCap: 0,
+        ageMinutes,
         isTrending: false,
+        isMigrated: true,
+        chartUrl: `https://www.geckoterminal.com/solana/tokens/${mint}`,
         source: m.source,
       });
     }
 
-    // 2. Fetch RugCheck Trending & Recent
-    const [trendingRes, recentRes] = await Promise.allSettled([
-      publicHttp.get('https://api.rugcheck.xyz/v1/stats/trending'),
-      publicHttp.get('https://api.rugcheck.xyz/v1/stats/recent'),
-    ]);
-
-    if (trendingRes.status === 'fulfilled') {
-      extractRugCheckItems(trendingRes.value?.data, 'RugCheck Trending', candidates);
-    } else {
-      console.error(`[RugCheck] trending failed: ${trendingRes.reason?.message}`);
-    }
-
-    if (recentRes.status === 'fulfilled') {
-      extractRugCheckItems(recentRes.value?.data, 'RugCheck Recent', candidates);
-    } else {
-      console.error(`[RugCheck] recent failed: ${recentRes.reason?.message}`);
-    }
-
-    const mintList = [...candidates.keys()].slice(0, MAX_JUP_BATCH_SIZE);
-    if (mintList.length === 0) {
-      console.log('[SOL Scan] No Solana candidates available yet.');
+    if (finalCandidates.length === 0) {
+      console.log(
+        `[SOL Scan] Evaluated ${bestByMint.size} SOL tokens — none passed 30-90m + Jupiter confirmation.`
+      );
       return;
     }
 
-    // 3. Batch-confirm live prices & liquidity via Jupiter Price API (ONE call)
-    const jupPrices = await fetchJupiterPricesBatch(mintList);
-    if (jupPrices.size === 0) {
-      console.log('[SOL Scan] Jupiter returned no live prices for current candidates.');
-      return;
-    }
+    // Rank strongest first: highest 1h volume -> txns -> liquidity -> PumpPortal bonus
+    finalCandidates.sort((a, b) => {
+      if (b.volumeH1 !== a.volumeH1) return b.volumeH1 - a.volumeH1;
+      if (b.txnsH1 !== a.txnsH1) return b.txnsH1 - a.txnsH1;
+      if (b.liquidityUsd !== a.liquidityUsd) return b.liquidityUsd - a.liquidityUsd;
+      return (b.isMigrated ? 1 : 0) - (a.isMigrated ? 1 : 0);
+    });
 
-    // Filter & rank strongest candidates before calling full RugCheck reports
-    const pricedCandidates = [];
-    for (const mint of mintList) {
-      const c = candidates.get(mint);
-      const jup = jupPrices.get(mint);
-      if (!c || !jup) continue;
-
-      const createdAtMs = jup.createdAtMs || c.detectedAt || 0;
-      const ageMinutes = createdAtMs > 0 ? (now - createdAtMs) / 60000 : -1;
-
-      // Filter: 40-60 min age OR fresh PumpPortal migration (<= 60 min) with live liquidity
-      const ageMatch =
-        (ageMinutes >= MIN_AGE_MINUTES && ageMinutes <= MAX_AGE_MINUTES) ||
-        (c.isMigrated && ageMinutes >= 0 && ageMinutes <= MAX_AGE_MINUTES);
-
-      if (!ageMatch) continue;
-      if (jup.liquidity > 0 && jup.liquidity < MIN_LIQUIDITY_USD) continue;
-
-      // Strength score: trending + migration + liquidity + 24h momentum + votes
-      const strength =
-        (c.isTrending ? 50000 : 0) +
-        (c.isMigrated ? 30000 : 0) +
-        jup.liquidity +
-        Math.max(0, jup.priceChange24h) * 200 +
-        c.voteCount * 1000;
-
-      pricedCandidates.push({
-        ...c,
-        entryPrice: jup.usdPrice,
-        liquidityUsd: jup.liquidity,
-        ageMinutes,
-        strength,
-      });
-    }
-
-    if (pricedCandidates.length === 0) {
-      console.log(`[SOL Scan] Evaluated ${jupPrices.size} priced mints — none matched age/liquidity window.`);
-      return;
-    }
-
-    // Sort strongest first
-    pricedCandidates.sort((a, b) => b.strength - a.strength);
-
-    // 4. Verify safety via RugCheck (up to 5 top candidates) and publish Top #1 SAFE
-    const toCheck = pricedCandidates.slice(0, MAX_SOL_SAFETY_CHECKS_PER_CYCLE);
+    // 4. Verify RugCheck safety on top candidates and publish #1 SAFE
+    const toCheck = finalCandidates.slice(0, MAX_SOL_SAFETY_CHECKS_PER_CYCLE);
     for (const candidate of toCheck) {
       if (isPublishing || !canPublishChain('solana', Date.now())) return;
 
-      const report = await fetchRugCheckReport(candidate.mint);
+      const report = await fetchRugCheckReport(candidate.address);
       if (!report.safe) continue;
 
       const finalLiquidity = Math.max(candidate.liquidityUsd, report.totalMarketLiquidity);
-      if (finalLiquidity < MIN_LIQUIDITY_USD) {
-        console.log(
-          `[SOL Scan] Skipped ${candidate.mint}: liquidity too low ($${finalLiquidity.toFixed(0)}).`
-        );
-        continue;
-      }
+      if (finalLiquidity < MIN_LIQUIDITY_USD) continue;
 
-      const finalAgeMinutes =
-        candidate.ageMinutes > 0
-          ? candidate.ageMinutes
-          : report.detectedAtMs > 0
-            ? (Date.now() - report.detectedAtMs) / 60000
+      const marketCap =
+        candidate.marketCap > 0
+          ? candidate.marketCap
+          : report.totalSupply > 0
+            ? report.totalSupply * candidate.entryPrice
             : 0;
 
-      const marketCap = report.totalSupply > 0 ? report.totalSupply * candidate.entryPrice : 0;
-
       const alertData = {
-        chain: 'solana',
-        address: candidate.mint,
-        symbol: report.symbol || candidate.symbol || 'SOL',
-        name: report.name || candidate.name || report.symbol || 'Solana Token',
-        entryPrice: candidate.entryPrice,
+        ...candidate,
+        symbol: candidate.symbol !== 'SOL' ? candidate.symbol : report.symbol || 'SOL',
+        name: candidate.name || report.name || report.symbol || 'Solana Token',
         liquidityUsd: finalLiquidity,
         marketCap,
-        ageMinutes: finalAgeMinutes,
-        source: candidate.source,
         safetyBadge: report.badge,
-        chartUrl: `https://www.geckoterminal.com/solana/tokens/${candidate.mint}`,
       };
 
       isPublishing = true;
@@ -757,15 +809,14 @@ async function runSolanaScan() {
         const messageId = await sendTelegramMessage(buildSolAlertMessage(alertData));
         if (!messageId) return;
 
-        const key = normalizeKey('solana', candidate.mint);
-        alertedContracts.add(key);
-        migrationCandidates.delete(candidate.mint);
+        alertedContracts.add(candidate.key);
+        migrationCandidates.delete(candidate.address);
 
-        trackedTokens.set(key, {
-          key,
+        trackedTokens.set(candidate.key, {
+          key: candidate.key,
           chain: 'solana',
-          address: candidate.mint,
-          poolAddress: '',
+          address: candidate.address,
+          poolAddress: candidate.poolAddress || '',
           symbol: alertData.symbol,
           chartUrl: alertData.chartUrl,
           entryPrice: alertData.entryPrice,
@@ -777,7 +828,7 @@ async function runSolanaScan() {
         lastSolAlertAt = Date.now();
         solCooldownUntil = lastSolAlertAt + CHAIN_COOLDOWN_MS;
         console.log(
-          `[ALERT][SOL] Published $${alertData.symbol} (${alertData.address}). SOL cooldown 15m; BNB earliest in 7.5m.`
+          `[ALERT][SOL] Published $${alertData.symbol} (${alertData.address}) | Age: ${Math.round(alertData.ageMinutes)}m | Vol1h: ${formatUsd(alertData.volumeH1)} | Liq: ${formatUsd(alertData.liquidityUsd)}`
         );
         return;
       } finally {
@@ -785,7 +836,7 @@ async function runSolanaScan() {
       }
     }
 
-    console.log('[SOL Scan] Top Solana candidates did not pass RugCheck/liquidity checks.');
+    console.log(`[SOL Scan] ${finalCandidates.length} candidate(s) failed RugCheck/liquidity checks.`);
   } catch (err) {
     console.error(`[SOL Scan error] ${err.message}`);
   } finally {
@@ -794,56 +845,8 @@ async function runSolanaScan() {
 }
 
 // ---------------------------------------------------------------------------
-// BNB / BSC Scan Cycle (every 120s — GeckoTerminal + GoPlus)
+// BNB / BSC Scan Cycle (every 120s — GeckoTerminal 40 pools + GoPlus)
 // ---------------------------------------------------------------------------
-function parseGeckoPools(responseData) {
-  if (!responseData || !Array.isArray(responseData.data)) return [];
-
-  const includedTokens = new Map();
-  if (Array.isArray(responseData.included)) {
-    for (const item of responseData.included) {
-      if (item?.type === 'token' && item?.id) {
-        includedTokens.set(item.id, item.attributes || {});
-      }
-    }
-  }
-
-  const pools = [];
-  for (const pool of responseData.data) {
-    const attrs = pool?.attributes;
-    if (!attrs?.address) continue;
-
-    const baseRelId = pool?.relationships?.base_token?.data?.id || '';
-    const tokenMeta = includedTokens.get(baseRelId) || {};
-    const addressFromId = baseRelId.startsWith('bsc_') ? baseRelId.slice(4) : '';
-    const tokenAddress = tokenMeta.address || addressFromId;
-    if (!tokenAddress || !/^0x[a-fA-F0-9]{40}$/.test(tokenAddress)) continue;
-
-    const nameParts = String(attrs.name || '').split('/').map((s) => s.trim());
-    const symbol = tokenMeta.symbol || nameParts[0] || 'TOKEN';
-    const name = tokenMeta.name || symbol;
-
-    pools.push({
-      chain: 'bsc',
-      poolAddress: attrs.address,
-      address: tokenAddress,
-      symbol,
-      name,
-      priceUsd: Number(attrs.base_token_price_usd) || 0,
-      liquidityUsd: Number(attrs.reserve_in_usd) || 0,
-      volumeH1: Number(attrs.volume_usd?.h1) || 0,
-      txnsH1:
-        (Number(attrs.transactions?.h1?.buys) || 0) +
-        (Number(attrs.transactions?.h1?.sells) || 0),
-      marketCap: Number(attrs.market_cap_usd ?? attrs.fdv_usd) || 0,
-      createdAtMs: parseTimestampMs(attrs.pool_created_at),
-      chartUrl: `https://www.geckoterminal.com/bsc/pools/${attrs.address}`,
-    });
-  }
-
-  return pools;
-}
-
 async function runBscScan() {
   if (isScanningBsc || isPublishing) return;
   if (isGeckoCoolingDown()) {
@@ -862,25 +865,13 @@ async function runBscScan() {
   try {
     cleanupSafetyCache(now);
 
-    const trendingData = await geckoGet(
-      'https://api.geckoterminal.com/api/v2/networks/bsc/trending_pools?include=base_token',
-      'trending_pools'
-    );
-    if (isGeckoCoolingDown()) return;
-
-    const newPoolsData = await geckoGet(
-      'https://api.geckoterminal.com/api/v2/networks/bsc/new_pools?include=base_token',
-      'new_pools'
-    );
-    if (isGeckoCoolingDown()) return;
-
-    const allPools = [...parseGeckoPools(trendingData), ...parseGeckoPools(newPoolsData)];
+    const allPools = await fetchGeckoNetworkPools('bsc');
     if (allPools.length === 0) {
       console.log('[BSC Scan] No pools returned from GeckoTerminal.');
       return;
     }
 
-    // Keep highest-liquidity pool per token
+    // Keep highest-liquidity pool per BSC token
     const bestByToken = new Map();
     for (const p of allPools) {
       if (isIgnoredToken('bsc', p.address)) continue;
@@ -893,7 +884,7 @@ async function runBscScan() {
       }
     }
 
-    // Strict filter: 40-60 min age, liquidity >= $5k, 1h volume >= $15k
+    // Filter: 30-90 min age, liquidity >= $4K, 1h volume >= $8K
     const qualified = [];
     for (const pool of bestByToken.values()) {
       if (!pool.createdAtMs || pool.priceUsd <= 0) continue;
@@ -910,7 +901,7 @@ async function runBscScan() {
     }
 
     if (qualified.length === 0) {
-      console.log(`[BSC Scan] Checked ${bestByToken.size} BSC tokens — none matched 40-60m criteria.`);
+      console.log(`[BSC Scan] Checked ${bestByToken.size} BSC tokens — none matched 30-90m criteria.`);
       return;
     }
 
@@ -956,7 +947,7 @@ async function runBscScan() {
         lastBscAlertAt = Date.now();
         bscCooldownUntil = lastBscAlertAt + CHAIN_COOLDOWN_MS;
         console.log(
-          `[ALERT][BNB] Published $${candidate.symbol} (${candidate.address}). BNB cooldown 15m.`
+          `[ALERT][BNB] Published $${candidate.symbol} (${candidate.address}) | Age: ${Math.round(candidate.ageMinutes)}m | Vol1h: ${formatUsd(candidate.volumeH1)} | Liq: ${formatUsd(candidate.liquidityUsd)}`
         );
         return;
       } finally {
@@ -964,7 +955,7 @@ async function runBscScan() {
       }
     }
 
-    console.log('[BSC Scan] Qualified BSC tokens did not pass GoPlus checks.');
+    console.log(`[BSC Scan] ${qualified.length} qualified BSC token(s) failed GoPlus checks.`);
   } catch (err) {
     console.error(`[BSC Scan error] ${err.message}`);
   } finally {
@@ -1020,7 +1011,7 @@ async function runMultiplierTracker() {
         const poolList = chunk.map((t) => t.poolAddress).join(',');
         const multiData = await geckoGet(
           `https://api.geckoterminal.com/api/v2/networks/bsc/pools/multi/${poolList}`,
-          'pools/multi'
+          'bsc/pools/multi'
         );
 
         if (!multiData || !Array.isArray(multiData.data)) continue;
@@ -1088,9 +1079,9 @@ const solTimer = setInterval(runSolanaScan, SOL_SCAN_INTERVAL_MS);
 const bscTimer = setInterval(runBscScan, BSC_SCAN_INTERVAL_MS);
 const multiplierTimer = setInterval(runMultiplierTracker, MULTIPLIER_INTERVAL_MS);
 
-// Initial staggered starts so logs and requests stay clean
+// Staggered initial scans so GeckoTerminal requests never burst simultaneously
 setTimeout(runSolanaScan, 8000);
-setTimeout(runBscScan, 20000);
+setTimeout(runBscScan, 40000);
 
 function shutdown(signal) {
   console.log(`[Shutdown] Received ${signal}. Closing cleanly...`);
@@ -1115,5 +1106,5 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 console.log(
-  '[Started] Zero-DexScreener Dual-Chain Backup Bot | SOL: PumpPortal+RugCheck+Jupiter (95s) | BSC: GeckoTerminal+GoPlus (120s) | Multipliers: 90s'
+  '[Started] Zero-DexScreener Dual-Chain Bot | Age: 30-90m | Liq >= $4K | Vol1h >= $8K | SOL: Gecko(40)+PumpPortal+Jup+RugCheck | BSC: Gecko(40)+GoPlus'
 );
